@@ -36,6 +36,8 @@ use snafu::ResultExt;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
 use crate::blk::qcow2::{QCOW2_MAX_BACKING_DEPTH, Qcow2, Qcow2Options};
+#[cfg(feature = "swap-disk")]
+use crate::blk::swap::SwapDisk;
 use crate::blk::{self, ImageFormat, LockedFile, SECTOR_SIZE};
 use crate::sync::notifier::Notifier;
 use crate::virtio::dev::{DevSpec, Virtio, WorkerParam};
@@ -77,6 +79,9 @@ pub struct Request {
 }
 
 pub const VIRTIO_BLK_ID_SIZE: usize = 20;
+
+/// Size of one `virtio_blk_discard_write_zeroes` segment.
+const DISCARD_SEGMENT_SIZE: usize = 16;
 
 bitflags! {
     pub struct BlockFeature(u128) {
@@ -158,10 +163,34 @@ impl DevSpec for BlkFileSpec {
     }
 }
 
+/// A VirtIO block device backed by a mindcastle block-swap image.
+#[cfg(feature = "swap-disk")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Help)]
+pub struct SwapDiskSpec {
+    /// Path to a mindcastle `.swap` image.
+    pub path: Box<Path>,
+    /// System API for asynchronous IO. Swap requests are completed
+    /// synchronously on the device worker, so this only selects the event
+    /// loop that drives the queues. [default: mio]
+    #[serde(default)]
+    pub api: WorkerApi,
+}
+
+#[cfg(feature = "swap-disk")]
+impl DevSpec for SwapDiskSpec {
+    type Device = Block;
+
+    fn build(self, name: impl Into<Arc<str>>) -> Result<Block> {
+        Block::new_swap(self, name)
+    }
+}
+
 #[derive(Debug)]
 enum BlkBackend {
     Raw(LockedFile),
     Qcow2(Box<Qcow2>),
+    #[cfg(feature = "swap-disk")]
+    Swap(SwapDisk),
 }
 
 impl BlkBackend {
@@ -191,6 +220,8 @@ impl BlkBackend {
         match self {
             BlkBackend::Raw(file) => blk::read_exact_zero_tail(file, buf, offset, 0),
             BlkBackend::Qcow2(img) => img.read_at(buf, offset),
+            #[cfg(feature = "swap-disk")]
+            BlkBackend::Swap(swap) => swap.read_at(offset, buf),
         }
     }
 
@@ -198,6 +229,8 @@ impl BlkBackend {
         match self {
             BlkBackend::Raw(file) => file.write_all_at(buf, offset),
             BlkBackend::Qcow2(img) => img.write_at(buf, offset),
+            #[cfg(feature = "swap-disk")]
+            BlkBackend::Swap(swap) => swap.write_at(offset, buf),
         }
     }
 
@@ -205,6 +238,8 @@ impl BlkBackend {
         match self {
             BlkBackend::Raw(file) => file.sync_data(),
             BlkBackend::Qcow2(img) => img.flush(),
+            #[cfg(feature = "swap-disk")]
+            BlkBackend::Swap(swap) => swap.flush(),
         }
     }
 }
@@ -228,6 +263,45 @@ impl UringState {
     fn new() -> Self {
         Self {
             qcow2_in_flight: HashMap::new(),
+        }
+    }
+}
+
+impl BlkBackend {
+    /// Returns `true` if the backend supports discard and write-zeroes.
+    fn supports_discard(&self) -> bool {
+        match self {
+            BlkBackend::Raw(_) | BlkBackend::Qcow2(_) => false,
+            #[cfg(feature = "swap-disk")]
+            BlkBackend::Swap(_) => true,
+        }
+    }
+
+    fn discard(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        match self {
+            BlkBackend::Raw(_) | BlkBackend::Qcow2(_) => {
+                let _ = (offset, len);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "discard is not supported",
+                ))
+            }
+            #[cfg(feature = "swap-disk")]
+            BlkBackend::Swap(swap) => swap.discard(offset, len),
+        }
+    }
+
+    fn write_zeroes(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        match self {
+            BlkBackend::Raw(_) | BlkBackend::Qcow2(_) => {
+                let _ = (offset, len);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "write-zeroes is not supported",
+                ))
+            }
+            #[cfg(feature = "swap-disk")]
+            BlkBackend::Swap(swap) => swap.write_zeroes(offset, len),
         }
     }
 }
@@ -297,6 +371,37 @@ impl Block {
         })
     }
 
+    /// Opens a block-swap image as the backing store.
+    #[cfg(feature = "swap-disk")]
+    pub fn new_swap(spec: SwapDiskSpec, name: impl Into<Arc<str>>) -> Result<Self> {
+        let swap_open = error::SwapOpen {
+            path: spec.path.as_ref(),
+        };
+        let disk = SwapDisk::open(&spec.path).context(swap_open)?;
+        let config = BlockConfig {
+            capacity: disk.len() / SECTOR_SIZE as u64,
+            num_queues: 1,
+            max_discard_sectors: u32::MAX,
+            max_discard_seg: 32,
+            discard_sector_alignment: 1,
+            max_write_zeroes_sectors: u32::MAX,
+            max_write_zeroes_seg: 32,
+            write_zeroes_may_unmap: 1,
+            ..Default::default()
+        };
+        let config = Arc::new(config);
+        let feature = BlockFeature::FLUSH | BlockFeature::DISCARD | BlockFeature::WRITE_ZEROS;
+        Ok(Block {
+            name: name.into(),
+            disk: BlkBackend::Swap(disk),
+            config,
+            feature,
+            api: spec.api,
+            #[cfg(target_os = "linux")]
+            uring: UringState::new(),
+        })
+    }
+
     /// Returns the offset of the data of `request` in the disk image, or
     /// logs and returns `None` if `len` bytes from its sector are not whole
     /// sectors within the capacity of the device.
@@ -339,6 +444,21 @@ impl Block {
                     *status = Status::IOERR.into();
                     return Ok(BlkRequest::Done { written: 1 });
                 };
+                #[cfg(feature = "swap-disk")]
+                if let BlkBackend::Swap(swap) = &self.disk {
+                    let written = match swap.read_at(offset, data) {
+                        Ok(()) => {
+                            *status = Status::OK.into();
+                            data.len() as u32 + 1
+                        }
+                        Err(e) => {
+                            log::error!("{}: read: {e}", self.name);
+                            *status = Status::IOERR.into();
+                            1
+                        }
+                    };
+                    return Ok(BlkRequest::Done { written });
+                }
                 Ok(BlkRequest::In {
                     data,
                     offset,
@@ -358,13 +478,112 @@ impl Block {
                     *status = Status::IOERR.into();
                     return Ok(BlkRequest::Done { written: 1 });
                 };
+                #[cfg(feature = "swap-disk")]
+                if let BlkBackend::Swap(swap) = &self.disk {
+                    let written = match swap.write_at(offset, data) {
+                        Ok(()) => {
+                            *status = Status::OK.into();
+                            1
+                        }
+                        Err(e) => {
+                            log::error!("{}: write: {e}", self.name);
+                            *status = Status::IOERR.into();
+                            1
+                        }
+                    };
+                    return Ok(BlkRequest::Done { written });
+                }
                 Ok(BlkRequest::Out {
                     data,
                     offset,
                     status,
                 })
             }
-            RequestType::FLUSH => Ok(BlkRequest::Flush { status }),
+            RequestType::FLUSH => {
+                #[cfg(feature = "swap-disk")]
+                if let BlkBackend::Swap(swap) = &self.disk {
+                    let written = match swap.flush() {
+                        Ok(()) => {
+                            *status = Status::OK.into();
+                            1
+                        }
+                        Err(e) => {
+                            log::error!("{}: flush: {e}", self.name);
+                            *status = Status::IOERR.into();
+                            1
+                        }
+                    };
+                    return Ok(BlkRequest::Done { written });
+                }
+                Ok(BlkRequest::Flush { status })
+            }
+            RequestType::DISCARD | RequestType::WRITE_ZEROES => {
+                if !self.disk.supports_discard() {
+                    log::error!(
+                        "{}: unimplemented op on this disk: {:#x?}",
+                        self.name,
+                        request.type_
+                    );
+                    *status = Status::UNSUPP.into();
+                    return Ok(BlkRequest::Done { written: 1 });
+                }
+                let mut segments = Vec::new();
+                for slice in data_out {
+                    segments.extend_from_slice(slice);
+                }
+                if segments.is_empty() || segments.len() % DISCARD_SEGMENT_SIZE != 0 {
+                    return error::InvalidBuffer.fail();
+                }
+                let capacity = self.config.capacity * SECTOR_SIZE as u64;
+                let result = (|| -> std::io::Result<()> {
+                    let (segments, _) = segments.as_chunks::<DISCARD_SEGMENT_SIZE>();
+                    for segment in segments {
+                        let sector = u64::from_le_bytes(segment[0..8].try_into().unwrap());
+                        let num_sectors =
+                            u32::from_le_bytes(segment[8..12].try_into().unwrap()) as u64;
+                        // The flags only say whether write-zeroes may unmap;
+                        // the swap backend writes zeroes either way.
+                        let offset = sector.checked_mul(SECTOR_SIZE as u64).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "discard offset overflows",
+                            )
+                        })?;
+                        let len = num_sectors.checked_mul(SECTOR_SIZE as u64).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "discard length overflows",
+                            )
+                        })?;
+                        let end = offset.checked_add(len).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "discard range overflows",
+                            )
+                        })?;
+                        if end > capacity {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "discard range beyond end of disk",
+                            ));
+                        }
+                        if request.type_ == RequestType::DISCARD {
+                            self.disk.discard(offset, len)?;
+                        } else {
+                            self.disk.write_zeroes(offset, len)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => *status = Status::OK.into(),
+                    Err(e) => {
+                        log::error!("{}: discard/write-zeroes: {e}", self.name);
+                        *status = Status::IOERR.into();
+                    }
+                }
+                Ok(BlkRequest::Done { written: 1 })
+            }
             RequestType::GET_ID => {
                 let mut name_bytes = self.name.as_bytes();
                 let count = name_bytes.read_vectored(data_in)? as u32;
@@ -523,6 +742,8 @@ impl VirtioIoUring for Block {
         let req = Block::handle_desc(self, chain)?;
         match (&mut self.disk, req) {
             (_, BlkRequest::Done { written }) => Ok(BufferAction::Written(written)),
+            #[cfg(feature = "swap-disk")]
+            (BlkBackend::Swap(_), _) => unreachable!("swap requests complete synchronously"),
             (BlkBackend::Raw(file), BlkRequest::In { data, offset, .. }) => {
                 let fd = Fd(file.as_raw_fd());
                 let read = opcode::Read::new(fd, data.as_mut_ptr(), data.len() as u32)
@@ -648,6 +869,8 @@ impl VirtioIoUring for Block {
         };
 
         match &self.disk {
+            #[cfg(feature = "swap-disk")]
+            BlkBackend::Swap(_) => unreachable!("swap requests complete synchronously"),
             BlkBackend::Qcow2(img) => {
                 let Some(op) = self.uring.qcow2_in_flight.remove(&chain.id()) else {
                     return error::InvalidBuffer.fail();

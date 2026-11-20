@@ -14,6 +14,8 @@
 
 #[path = "qcow2/qcow2.rs"]
 pub mod qcow2;
+#[cfg(feature = "swap-disk")]
+pub mod swap;
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};

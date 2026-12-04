@@ -178,6 +178,30 @@ impl DevSpec for SwapDiskSpec {
     }
 }
 
+/// Reads exactly `buf.len()` bytes at `offset` from a file, serving the
+/// bytes beyond EOF as zeroes.
+///
+/// The device capacity is the file size rounded up to whole 512-byte
+/// sectors, so a sector-aligned read that covers an unaligned tail
+/// legitimately extends past EOF. Such reads are filled with zeroes; a
+/// read that starts beyond EOF (beyond the device capacity) remains an
+/// error.
+fn read_exact_zero_tail(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let read = file.read_at(&mut buf[filled..], offset + filled as u64)?;
+        if read == 0 {
+            if filled == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            buf[filled..].fill(0);
+            return Ok(());
+        }
+        filled += read;
+    }
+    Ok(())
+}
+
 /// The storage behind a VirtIO block device.
 #[derive(Debug)]
 enum Disk {
@@ -204,7 +228,7 @@ impl Disk {
 
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         match self {
-            Disk::File(file) => file.read_exact_at(buf, offset),
+            Disk::File(file) => read_exact_zero_tail(file, buf, offset),
             #[cfg(feature = "swap-disk")]
             Disk::Swap(swap) => swap.read_at(offset, buf),
         }
@@ -316,7 +340,12 @@ impl Block {
 
         let len = disk.metadata().context(access_disk)?.len();
         let config = BlockConfig {
-            capacity: len / SECTOR_SIZE as u64,
+            // The device capacity is the file size rounded up to whole
+            // 512-byte sectors, so an unaligned tail (e.g. a 461-byte file)
+            // still appears as a full, NUL-padded sector instead of silently
+            // truncating the last bytes. `read_exact_at` serves the bytes
+            // beyond EOF as zeroes.
+            capacity: len.div_ceil(SECTOR_SIZE as u64),
             num_queues: 1,
             ..Default::default()
         };
@@ -704,7 +733,23 @@ impl VirtioIoUring for Block {
                 Ok(1)
             }
             BlkRequest::In { data, status, .. } => {
-                *status = status_code.into();
+                // Reads on a regular file only come back short or empty at
+                // the end of file. The device capacity is the file size
+                // rounded up to whole 512-byte sectors, so a sector-aligned
+                // read covering an unaligned tail legitimately extends past
+                // EOF: pad the rest of the guest buffer with zeroes. A read
+                // that starts beyond EOF (result 0) stays an error, matching
+                // the Mio worker's `read_exact_at`.
+                if result >= 0 && result < data.len() as i32 {
+                    if result == 0 {
+                        *status = Status::IOERR.into();
+                    } else {
+                        data[result as usize..].fill(0);
+                        *status = status_code.into();
+                    }
+                } else {
+                    *status = status_code.into();
+                }
                 Ok(data.len() as u32 + 1)
             }
             BlkRequest::Out { status, .. } => {
@@ -712,5 +757,63 @@ impl VirtioIoUring for Block {
                 Ok(1)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn capacity_is_rounded_up_to_whole_sectors() {
+        // A 461-byte image (an unaligned tar, say) must show up as a
+        // 1-sector device, not a 0-sector one.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("unaligned.img");
+        File::create(&path)
+            .unwrap()
+            .write_all(&[0xa5; 461])
+            .unwrap();
+        let block = Block::new(
+            BlkFileSpec {
+                path: Box::from(path.as_path()),
+                readonly: true,
+                api: WorkerApi::default(),
+            },
+            "test",
+        )
+        .unwrap();
+        assert_eq!(block.config.capacity, 1);
+    }
+
+    #[test]
+    fn read_of_unaligned_tail_is_zero_padded() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("unaligned.img");
+        File::create(&path)
+            .unwrap()
+            .write_all(&[0xa5; 461])
+            .unwrap();
+        let file = File::open(&path).unwrap();
+
+        // A full-sector read at offset 0 covers the 461 real bytes and
+        // serves the rest of the sector as zeroes.
+        let mut buf = [0x5a; 512];
+        read_exact_zero_tail(&file, &mut buf, 0).unwrap();
+        assert!(buf[..461].iter().all(|&b| b == 0xa5));
+        assert!(buf[461..].iter().all(|&b| b == 0));
+
+        // A partial-tail read starting beyond EOF is an error.
+        let mut buf = [0u8; 512];
+        assert!(read_exact_zero_tail(&file, &mut buf, 512).is_err());
+
+        // Aligned full-file reads are unaffected.
+        let mut buf = [0u8; 461];
+        read_exact_zero_tail(&file, &mut buf, 0).unwrap();
+        assert!(buf.iter().all(|&b| b == 0xa5));
     }
 }

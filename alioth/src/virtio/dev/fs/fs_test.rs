@@ -247,6 +247,8 @@ fn test_virtio_fs_worker_end_to_end() {
     // Build via SharedDirSpec with tag longer than 36 bytes (truncation) and DAX window.
     let long_tag = "a_very_long_virtiofs_mount_tag_exceeding_36_bytes";
     let dev = SharedDirSpec {
+        uid: None,
+        gid: None,
         tag: long_tag.to_owned(),
         path: dir.path().into(),
         dax_window: 2 * page,

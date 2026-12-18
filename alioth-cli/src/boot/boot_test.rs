@@ -194,6 +194,8 @@ fn test_parse_args() {
                 path: Path::new("/home").into(),
                 tag: "home".into(),
                 dax_window: 1 << 30,
+                uid: None,
+                gid: None,
             }),
             #[cfg(target_os = "linux")]
             FsSpec::Vu(VuFsSpec {

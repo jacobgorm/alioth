@@ -1130,6 +1130,31 @@ fn statfs_test() {
 }
 
 #[test]
+fn owner_test() {
+    let dirs = Dirs::new();
+    fs::write(dirs.share.join("f"), "x").unwrap();
+    let mut fuse = dirs.passthrough().with_owner(1000, 1001);
+    let f = fuse.lookup(&hdr(FuseOpcode::LOOKUP), &c_name("f")).unwrap();
+    assert_eq!((f.attr.uid, f.attr.gid), (1000, 1001));
+
+    // chown is accepted and changes nothing.
+    let out = fuse
+        .set_attr(
+            &node(f.nodeid, FuseOpcode::SETATTR),
+            &FuseSetattrIn {
+                valid: 2 | 4,
+                uid: 0,
+                gid: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!((out.attr.uid, out.attr.gid), (1000, 1001));
+    let meta = fs::metadata(dirs.share.join("f")).unwrap();
+    assert_eq!(meta.uid(), unsafe { libc::getuid() });
+}
+
+#[test]
 fn two_handles_and_read_dir_restart_test() {
     let dirs = Dirs::new();
     for i in 0..3 {

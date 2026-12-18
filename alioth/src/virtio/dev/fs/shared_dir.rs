@@ -34,13 +34,24 @@ pub struct SharedDirSpec {
     /// 0 means no DAX. [default: 0]
     #[serde(default)]
     pub dax_window: usize,
+    /// Show every file as owned by this user id, e.g. the guest user that
+    /// works in the directory; changes of ownership are then ignored.
+    /// [default: the host's ids]
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// The group id to go with `uid`. [default: uid]
+    #[serde(default)]
+    pub gid: Option<u32>,
 }
 
 impl DevSpec for SharedDirSpec {
     type Device = Fs<Passthrough>;
 
     fn build(self, name: impl Into<Arc<str>>) -> Result<Fs<Passthrough>> {
-        let passthrough = Passthrough::new(self.path)?;
+        let mut passthrough = Passthrough::new(self.path)?;
+        if let Some(uid) = self.uid {
+            passthrough = passthrough.with_owner(uid, self.gid.unwrap_or(uid));
+        }
         let mut config = FsConfig {
             tag: [0; 36],
             num_request_queues: 1,

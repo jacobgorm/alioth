@@ -265,6 +265,7 @@ pub struct Passthrough {
     next_id: u64,
     handles: HashMap<u64, OpenHandle>,
     next_fh: u64,
+    owner: Option<(u32, u32)>,
     dax_region: Option<Box<dyn DaxRegion>>,
 }
 
@@ -289,8 +290,19 @@ impl Passthrough {
             next_id: FUSE_ROOT_ID + 1,
             handles: HashMap::new(),
             next_fh: 1,
+            owner: None,
             dax_region: None,
         })
+    }
+
+    /// Presents every file as owned by `uid`:`gid`, the way Docker Desktop
+    /// shows a container's user the files of a host folder; the guest's
+    /// requests to change ownership then succeed without changing anything.
+    /// Without this the guest sees the host's ids, and a guest user other
+    /// than the host's cannot write.
+    pub fn with_owner(mut self, uid: u32, gid: u32) -> Self {
+        self.owner = Some((uid, gid));
+        self
     }
 
     fn node_path(&self, id: u64) -> Result<&Path> {
@@ -336,7 +348,7 @@ impl Passthrough {
     }
 
     fn attr(&self, st: &libc::stat) -> FuseAttr {
-        let (uid, gid) = (st.st_uid, st.st_gid);
+        let (uid, gid) = self.owner.unwrap_or((st.st_uid, st.st_gid));
         FuseAttr {
             ino: st.st_ino as _,
             size: st.st_size as _,
@@ -537,7 +549,7 @@ impl Fuse for Passthrough {
                 })?,
             };
         }
-        if in_.valid & (fattr::UID | fattr::GID) != 0 {
+        if in_.valid & (fattr::UID | fattr::GID) != 0 && self.owner.is_none() {
             let uid = if in_.valid & fattr::UID != 0 {
                 in_.uid
             } else {

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod remote;
 pub mod shared_dir;
 #[cfg(target_os = "linux")]
 pub mod vu;
@@ -324,6 +325,16 @@ where
         }
 
         log::trace!("{name}: {opcode:?}, nodeid = {:#x}", hdr_in.nodeid);
+
+        if let Some((error, size)) = self.fuse.forward(hdr_in, in_, out) {
+            let Some(hdr_out) = hdr_out else {
+                return Ok(0);
+            };
+            hdr_out.unique = hdr_in.unique;
+            hdr_out.error = -error;
+            hdr_out.len = (size + size_of_val(hdr_out)) as u32;
+            return Ok(hdr_out.len);
+        }
 
         let ret = self.handle_msg(hdr_in, in_, out);
         if let Err(e) = &ret {

@@ -468,6 +468,9 @@ fn create<H: Hypervisor>(hypervisor: &H, spec: VmSpec) -> Result<Machine<H>, ali
     for (index, fs_spec) in spec.fs.into_iter().enumerate() {
         match fs_spec {
             FsSpec::Dir(dir_spec) => vm.add_virtio_dev(format!("virtio-fs-{index}"), dir_spec),
+            FsSpec::Remote(remote_spec) => {
+                vm.add_virtio_dev(format!("virtio-fs-{index}"), remote_spec)
+            }
             #[cfg(target_os = "linux")]
             FsSpec::Vu(vu_fs_spec) => vm.add_virtio_dev(format!("vu-fs-{index}"), vu_fs_spec),
         }?;

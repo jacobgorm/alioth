@@ -29,6 +29,7 @@ use alioth::virtio::dev::blk::BlkFileSpec;
 #[cfg(feature = "swap-disk")]
 use alioth::virtio::dev::blk::SwapDiskSpec;
 use alioth::virtio::dev::entropy::EntropySpec;
+use alioth::virtio::dev::fs::remote::RemoteFsSpec;
 use alioth::virtio::dev::fs::shared_dir::SharedDirSpec;
 #[cfg(target_os = "macos")]
 use alioth::virtio::dev::net::vmnet::VmnetSpec;
@@ -80,6 +81,9 @@ pub enum FsSpec {
     /// VirtIO FS device backed by a shared directory.
     #[serde(alias = "dir")]
     Dir(SharedDirSpec),
+    /// VirtIO FS device whose requests go to a FUSE server over a Unix socket.
+    #[serde(alias = "remote")]
+    Remote(RemoteFsSpec),
     #[cfg(target_os = "linux")]
     /// VirtIO FS device backed by a vhost-user process, e.g. virtiofsd.
     #[serde(alias = "vu")]

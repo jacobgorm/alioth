@@ -14,6 +14,7 @@
 
 pub mod bindings;
 pub mod passthrough;
+pub mod remote;
 
 use std::ffi::{FromBytesUntilNulError, OsStr};
 use std::fmt::Debug;
@@ -269,6 +270,21 @@ pub trait Fuse {
     fuse_method!(setup_mapping, &FuseSetupmappingIn, ());
     fuse_method!(remove_mapping, &[u8], ());
     fn set_dax_region(&mut self, dax_region: Box<dyn DaxRegion>);
+    /// Serves a request whole, for a backend that hands requests on (to a
+    /// FUSE server elsewhere) rather than serving each operation itself.
+    /// `in_` is the request after its header; the reply after its header
+    /// goes in `out`. Returns the reply's error, a Linux errno as the
+    /// guest knows it (0 for success), and the size written to `out`; or
+    /// `None`, the default, for the request to go to the methods above.
+    fn forward(
+        &mut self,
+        hdr: &FuseInHeader,
+        in_: &[IoSlice],
+        out: &mut [IoSliceMut],
+    ) -> Option<(i32, usize)> {
+        let _ = (hdr, in_, out);
+        None
+    }
 }
 
 #[cfg(test)]

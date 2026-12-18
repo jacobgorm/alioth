@@ -18,6 +18,7 @@ use std::fs::{self, File};
 use std::io::{IoSlice, IoSliceMut, Read};
 use std::os::unix;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::slice;
@@ -25,11 +26,12 @@ use std::slice;
 use alioth::fuse::bindings::{
     FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseCreateIn, FuseDirent,
     FuseDirentType, FuseFlushIn, FuseForgetIn, FuseGetattrFlag, FuseGetattrIn, FuseInHeader,
-    FuseInitIn, FuseIoctlIn, FuseOpcode, FuseOpenIn, FusePollIn, FuseReadIn, FuseReleaseIn,
-    FuseRemovemappingIn, FuseRemovemappingOne, FuseRename2In, FuseRenameIn, FuseSetupmappingFlag,
-    FuseSetupmappingIn, FuseSyncfsIn, FuseWriteIn, LinuxErrno, RenameFlag,
+    FuseInitIn, FuseIoctlIn, FuseLinkIn, FuseMkdirIn, FuseOpcode, FuseOpenIn, FusePollIn,
+    FuseReadIn, FuseReleaseIn, FuseRemovemappingIn, FuseRemovemappingOne, FuseRename2In,
+    FuseRenameIn, FuseSetattrIn, FuseSetupmappingFlag, FuseSetupmappingIn, FuseSyncfsIn,
+    FuseWriteIn, LinuxErrno, RenameFlag,
 };
-use alioth::fuse::passthrough::Passthrough;
+use alioth::fuse::passthrough::{Passthrough, linux_o};
 use alioth::fuse::{Error, Fuse};
 use alioth::mem::mapped::ArcMemPages;
 use assert_matches::assert_matches;
@@ -155,7 +157,7 @@ fn read_dir_stops_when_buffers_full_test() {
 
 /// Creates a file for reading and writing, truncating it if it exists.
 const CREATE_IN: FuseCreateIn = FuseCreateIn {
-    flags: (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u32,
+    flags: linux_o::RDWR | linux_o::CREAT | linux_o::TRUNC,
     mode: 0o644,
     umask: 0,
     open_flags: 0,
@@ -329,7 +331,7 @@ fn open_test(#[case] symlink: bool) {
         ..hdr(FuseOpcode::OPEN)
     };
     let in_ = FuseOpenIn {
-        flags: (libc::O_RDWR | libc::O_TRUNC) as u32,
+        flags: linux_o::RDWR | linux_o::TRUNC,
         open_flags: 0,
     };
     let ret = fuse.open(&open_hdr, &in_);
@@ -583,7 +585,8 @@ fn lookup_refcount_forget_and_getattr_test() {
     assert_matches!(err, Error::NodeId { .. });
     assert_eq!(err.error_code(), LinuxErrno::ENOENT.raw());
 
-    // Symlink swap after lookup is blocked by O_NOFOLLOW (ELOOP).
+    // A symlink swapped in after lookup is never followed: get_attr reports
+    // the link itself, not the file outside the share.
     let target = dirs.outside.join("secret");
     fs::write(&target, "secret").unwrap();
     let entry = fuse
@@ -591,7 +594,7 @@ fn lookup_refcount_forget_and_getattr_test() {
         .unwrap();
     fs::remove_file(&file).unwrap();
     unix::fs::symlink(&target, &file).unwrap();
-    let err = fuse
+    let attr = fuse
         .get_attr(
             &FuseInHeader {
                 nodeid: entry.nodeid,
@@ -599,8 +602,9 @@ fn lookup_refcount_forget_and_getattr_test() {
             },
             &FuseGetattrIn::default(),
         )
-        .unwrap_err();
-    assert_eq!(err.error_code(), LinuxErrno::ELOOP.raw());
+        .unwrap();
+    assert_eq!(attr.attr.mode & libc::S_IFMT as u32, libc::S_IFLNK as u32);
+    assert_eq!(attr.attr.size, target.as_os_str().len() as u64);
 }
 
 #[test]
@@ -759,17 +763,38 @@ fn unlink_rmdir_and_rename_test() {
         "payload"
     );
 
-    // rename2 with NOREPLACE returns Unsupported (EOPNOTSUPP).
+    // rename2 with NOREPLACE refuses an existing target (EEXIST).
+    fs::write(dirs.share.join("sub/c.txt"), "keep").unwrap();
+    let sub_hdr = FuseInHeader {
+        nodeid: sub.nodeid,
+        ..hdr(FuseOpcode::RENAME2)
+    };
+    let noreplace = FuseRename2In {
+        newdir: sub.nodeid,
+        flags: RenameFlag::NOREPLACE.bits(),
+        padding: 0,
+    };
     let err = fuse
         .rename2(
-            &FuseInHeader {
-                nodeid: sub.nodeid,
-                ..hdr(FuseOpcode::RENAME2)
-            },
+            &sub_hdr,
+            &noreplace,
+            &[c_name("b.txt"), c_name("c.txt")].concat(),
+        )
+        .unwrap_err();
+    assert_eq!(err.error_code(), libc::EEXIST);
+    assert_eq!(
+        fs::read_to_string(dirs.share.join("sub/c.txt")).unwrap(),
+        "keep"
+    );
+    fs::remove_file(dirs.share.join("sub/c.txt")).unwrap();
+
+    // rename2 with EXCHANGE returns Unsupported (EOPNOTSUPP).
+    let err = fuse
+        .rename2(
+            &sub_hdr,
             &FuseRename2In {
-                newdir: sub.nodeid,
-                flags: RenameFlag::NOREPLACE.bits(),
-                padding: 0,
+                flags: RenameFlag::EXCHANGE.bits(),
+                ..noreplace
             },
             &[c_name("b.txt"), c_name("c.txt")].concat(),
         )
@@ -954,4 +979,231 @@ fn dax_mapping_lifecycle_test() {
     );
     fuse.remove_mapping(&node_hdr(FuseOpcode::REMOVEMAPPING), &rm_buf)
         .unwrap();
+}
+
+fn node(id: u64, opcode: FuseOpcode) -> FuseInHeader {
+    FuseInHeader {
+        nodeid: id,
+        ..hdr(opcode)
+    }
+}
+
+#[test]
+fn mkdir_symlink_link_and_readlink_test() {
+    let dirs = Dirs::new();
+    let mut fuse = dirs.passthrough();
+
+    let d = fuse
+        .mkdir(
+            &hdr(FuseOpcode::MKDIR),
+            &FuseMkdirIn {
+                mode: 0o777,
+                umask: 0o022,
+            },
+            &c_name("d"),
+        )
+        .unwrap();
+    let meta = fs::metadata(dirs.share.join("d")).unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+    assert_eq!(d.attr.mode & libc::S_IFMT as u32, libc::S_IFDIR as u32);
+
+    // A symlink is created as a link, its target kept verbatim.
+    let target = dirs.outside.to_str().unwrap();
+    let l = fuse
+        .symlink(
+            &node(d.nodeid, FuseOpcode::SYMLINK),
+            &[c_name("out"), c_name(target)].concat(),
+        )
+        .unwrap();
+    assert_eq!(l.attr.mode & libc::S_IFMT as u32, libc::S_IFLNK as u32);
+    let link = fuse
+        .read_link(&node(l.nodeid, FuseOpcode::READLINK))
+        .unwrap();
+    assert_eq!(link, target.as_bytes());
+
+    // ... and never followed on the host, not even as a directory on the way.
+    fs::write(dirs.outside.join("secret"), "secret").unwrap();
+    let err = fuse
+        .lookup(&node(l.nodeid, FuseOpcode::LOOKUP), &c_name("secret"))
+        .unwrap_err();
+    assert!([LinuxErrno::ELOOP.raw(), LinuxErrno::ENOTDIR.raw()].contains(&err.error_code()));
+    let err = fuse
+        .open(
+            &node(l.nodeid, FuseOpcode::OPEN),
+            &FuseOpenIn {
+                flags: linux_o::RDONLY,
+                open_flags: 0,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.error_code(), LinuxErrno::ELOOP.raw());
+
+    // A directory swapped for a symlink after its lookup is not followed.
+    fs::remove_file(dirs.share.join("d/out")).unwrap();
+    fs::remove_dir(dirs.share.join("d")).unwrap();
+    unix::fs::symlink(&dirs.outside, dirs.share.join("d")).unwrap();
+    let err = fuse
+        .lookup(&node(d.nodeid, FuseOpcode::LOOKUP), &c_name("secret"))
+        .unwrap_err();
+    assert!([LinuxErrno::ELOOP.raw(), LinuxErrno::ENOTDIR.raw()].contains(&err.error_code()));
+    fs::remove_file(dirs.share.join("d")).unwrap();
+
+    // A hard link names the same file.
+    fs::write(dirs.share.join("f"), "data").unwrap();
+    let f = fuse.lookup(&hdr(FuseOpcode::LOOKUP), &c_name("f")).unwrap();
+    let g = fuse
+        .link(
+            &hdr(FuseOpcode::LINK),
+            &FuseLinkIn {
+                oldnodeid: f.nodeid,
+            },
+            &c_name("g"),
+        )
+        .unwrap();
+    assert_eq!(g.attr.ino, f.attr.ino);
+    assert_eq!(fs::read_to_string(dirs.share.join("g")).unwrap(), "data");
+}
+
+#[test]
+fn set_attr_test() {
+    let dirs = Dirs::new();
+    let path = dirs.share.join("f");
+    fs::write(&path, "0123456789").unwrap();
+    let mut fuse = dirs.passthrough();
+    let f = fuse.lookup(&hdr(FuseOpcode::LOOKUP), &c_name("f")).unwrap();
+    let h = node(f.nodeid, FuseOpcode::SETATTR);
+
+    // chmod, truncate and both times by path.
+    let out = fuse
+        .set_attr(
+            &h,
+            &FuseSetattrIn {
+                valid: 1 | 8 | 16 | 32,
+                mode: 0o600,
+                size: 4,
+                atime: 1_000_000,
+                mtime: 2_000_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(out.attr.mode & 0o777, 0o600);
+    assert_eq!(out.attr.size, 4);
+    assert_eq!(out.attr.mtime, 2_000_000);
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(meta.len(), 4);
+    assert_eq!(meta.atime(), 1_000_000);
+    assert_eq!(meta.mtime(), 2_000_000);
+
+    // Truncate through an open handle.
+    let open = fuse
+        .open(
+            &node(f.nodeid, FuseOpcode::OPEN),
+            &FuseOpenIn {
+                flags: linux_o::RDWR,
+                open_flags: 0,
+            },
+        )
+        .unwrap();
+    fuse.set_attr(
+        &h,
+        &FuseSetattrIn {
+            valid: 8 | 64,
+            fh: open.fh,
+            size: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), 1);
+}
+
+#[test]
+fn statfs_test() {
+    let dirs = Dirs::new();
+    let mut fuse = dirs.passthrough();
+    let st = fuse.statfs(&hdr(FuseOpcode::STATFS)).unwrap();
+    assert!(st.st.blocks > 0);
+    assert!(st.st.namelen >= 255);
+}
+
+#[test]
+fn two_handles_and_read_dir_restart_test() {
+    let dirs = Dirs::new();
+    for i in 0..3 {
+        fs::write(dirs.share.join(format!("file{i}")), format!("{i}")).unwrap();
+    }
+    let mut fuse = dirs.passthrough();
+    let f = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), &c_name("file1"))
+        .unwrap();
+    let open_in = FuseOpenIn {
+        flags: linux_o::RDONLY,
+        open_flags: 0,
+    };
+    let a = fuse
+        .open(&node(f.nodeid, FuseOpcode::OPEN), &open_in)
+        .unwrap();
+    let b = fuse
+        .open(&node(f.nodeid, FuseOpcode::OPEN), &open_in)
+        .unwrap();
+    assert_ne!(a.fh, b.fh);
+    // Releasing one handle leaves the other open.
+    fuse.release(
+        &node(f.nodeid, FuseOpcode::RELEASE),
+        &FuseReleaseIn {
+            fh: a.fh,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut buf = [0u8; 4];
+    let n = fuse
+        .read(
+            &node(f.nodeid, FuseOpcode::READ),
+            &FuseReadIn {
+                fh: b.fh,
+                size: 4,
+                ..Default::default()
+            },
+            &mut [IoSliceMut::new(&mut buf)],
+        )
+        .unwrap();
+    assert_eq!(&buf[..n], b"1");
+
+    // read_dir can start again at any offset.
+    let dir = fuse.open_dir(&hdr(FuseOpcode::OPENDIR), &open_in).unwrap();
+    let mut read_at = |offset| {
+        let mut buf = vec![0u8; 4096];
+        let n = fuse
+            .read_dir(
+                &hdr(FuseOpcode::READDIR),
+                &FuseReadIn {
+                    fh: dir.fh,
+                    offset,
+                    size: 4096,
+                    ..Default::default()
+                },
+                &mut [IoSliceMut::new(&mut buf)],
+            )
+            .unwrap();
+        parse_dirents(&buf[..n]).0.len()
+    };
+    assert_eq!(read_at(0), 3);
+    assert_eq!(read_at(2), 1);
+    assert_eq!(read_at(0), 3);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn linux_errno_test() {
+    let linux_errno = |code| Error::from(std::io::Error::from_raw_os_error(code)).error_code();
+    assert_eq!(linux_errno(libc::ENOENT), 2);
+    assert_eq!(linux_errno(libc::ENOSYS), 38);
+    assert_eq!(linux_errno(libc::ENOTEMPTY), 39);
+    assert_eq!(linux_errno(libc::ELOOP), 40);
+    assert_eq!(linux_errno(libc::ENOATTR), 61);
+    assert_eq!(linux_errno(libc::EOPNOTSUPP), 95);
 }

@@ -30,7 +30,7 @@ use crate::fuse::bindings::{
     FuseRename2In, FuseRenameIn, FuseSetupmappingFlag, FuseSetupmappingIn, FuseSyncfsIn,
     FuseWriteIn, FuseWriteOut, LinuxErrno,
 };
-use crate::fuse::passthrough::Passthrough;
+use crate::fuse::passthrough::{Passthrough, linux_o};
 use crate::fuse::{DaxRegion, Error, Fuse};
 use crate::mem::mapped::{ArcMemPages, Ram};
 use crate::sys;
@@ -295,7 +295,7 @@ fn test_virtio_fs_worker_end_to_end() {
         let mut create_body = Vec::new();
         create_body.extend_from_slice(
             FuseCreateIn {
-                flags: (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u32,
+                flags: linux_o::RDWR | linux_o::CREAT | linux_o::TRUNC,
                 mode: 0o644,
                 umask: 0,
                 open_flags: 0,
@@ -588,7 +588,7 @@ fn test_virtio_fs_worker_end_to_end() {
         );
         assert_eq!(used_len, 0);
 
-        // 7) Unimplemented opcodes (POLL, IOCTL, GETXATTR, SETXATTR, STATFS) return -ENOSYS.
+        // 7) Unimplemented opcodes (POLL, IOCTL, GETXATTR, SETXATTR) return -ENOSYS.
         for (unique, reqs, w_lens) in [
             (
                 21u64,
@@ -627,15 +627,6 @@ fn test_virtio_fs_worker_end_to_end() {
                         .as_bytes()
                         .to_vec(),
                     b"user.k\0v".to_vec(),
-                ],
-                vec![size_of::<FuseOutHeader>() as u32],
-            ),
-            (
-                25,
-                vec![
-                    fuse_hdr(FuseOpcode::STATFS, 25, FUSE_ROOT_ID)
-                        .as_bytes()
-                        .to_vec(),
                 ],
                 vec![size_of::<FuseOutHeader>() as u32],
             ),

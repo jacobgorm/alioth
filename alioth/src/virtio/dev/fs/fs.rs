@@ -248,6 +248,20 @@ where
         match opcode {
             FuseOpcode::INIT => opcode_branch!(init, &_, _),
             FuseOpcode::GETATTR => opcode_branch!(get_attr, &_, _),
+            FuseOpcode::SETATTR => opcode_branch!(set_attr, &_, _),
+            FuseOpcode::MKDIR => opcode_branch!(mkdir, &_, &[u8], _),
+            FuseOpcode::SYMLINK => opcode_branch!(symlink, &[u8], _),
+            FuseOpcode::LINK => opcode_branch!(link, &_, &[u8], _),
+            FuseOpcode::READLINK => {
+                let target = self.fuse.read_link(hdr)?;
+                Ok(target.as_slice().read_vectored(out)?)
+            }
+            FuseOpcode::STATFS => {
+                let ret = self.fuse.statfs(hdr)?;
+                Ok(ret.as_bytes().read_vectored(out)?)
+            }
+            FuseOpcode::FSYNC | FuseOpcode::FSYNCDIR => opcode_branch!(fsync, &_, _),
+            FuseOpcode::BATCH_FORGET => opcode_branch!(batch_forget, &_, &[u8], _),
             FuseOpcode::OPEN => opcode_branch!(open, &_, _),
             FuseOpcode::OPENDIR => opcode_branch!(open_dir, &_, _),
             FuseOpcode::READDIR => opcode_branch!(read_dir, &_, &mut [IoSliceMut]),

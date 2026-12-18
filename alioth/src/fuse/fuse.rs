@@ -26,10 +26,11 @@ use snafu::Snafu;
 use crate::errors::DebugTrace;
 
 use self::bindings::{
-    FuseAttrOut, FuseCreateIn, FuseCreateOut, FuseEntryOut, FuseFlushIn, FuseForgetIn,
-    FuseGetattrIn, FuseInHeader, FuseInitIn, FuseInitOut, FuseIoctlIn, FuseIoctlOut, FuseOpcode,
-    FuseOpenIn, FuseOpenOut, FusePollIn, FusePollOut, FuseReadIn, FuseReleaseIn, FuseRename2In,
-    FuseRenameIn, FuseSetupmappingFlag, FuseSetupmappingIn, FuseSyncfsIn, FuseWriteIn,
+    FuseAttrOut, FuseBatchForgetIn, FuseCreateIn, FuseCreateOut, FuseEntryOut, FuseFlushIn,
+    FuseForgetIn, FuseFsyncIn, FuseGetattrIn, FuseInHeader, FuseInitIn, FuseInitOut, FuseIoctlIn,
+    FuseIoctlOut, FuseLinkIn, FuseMkdirIn, FuseOpcode, FuseOpenIn, FuseOpenOut, FusePollIn,
+    FusePollOut, FuseReadIn, FuseReleaseIn, FuseRename2In, FuseRenameIn, FuseSetattrIn,
+    FuseSetupmappingFlag, FuseSetupmappingIn, FuseStatfsOut, FuseSyncfsIn, FuseWriteIn,
     FuseWriteOut, LinuxErrno,
 };
 
@@ -232,6 +233,19 @@ pub trait DaxRegion: Debug + Send + Sync + 'static {
 pub trait Fuse {
     fuse_method!(init, &FuseInitIn, FuseInitOut);
     fuse_method!(get_attr, &FuseGetattrIn, FuseAttrOut);
+    fuse_method!(set_attr, &FuseSetattrIn, FuseAttrOut);
+    fuse_method!(batch_forget, &FuseBatchForgetIn, &[u8], ());
+    fuse_method!(fsync, &FuseFsyncIn, ());
+    fuse_method!(mkdir, &FuseMkdirIn, &[u8], FuseEntryOut);
+    fuse_method!(symlink, &[u8], FuseEntryOut);
+    fuse_method!(link, &FuseLinkIn, &[u8], FuseEntryOut);
+    /// The target of the symbolic link `hdr.nodeid`.
+    fn read_link(&mut self, hdr: &FuseInHeader) -> Result<Vec<u8>> {
+        fuse_no_impl!(hdr, ())
+    }
+    fn statfs(&mut self, hdr: &FuseInHeader) -> Result<FuseStatfsOut> {
+        fuse_no_impl!(hdr, ())
+    }
     fuse_method!(open, &FuseOpenIn, FuseOpenOut);
     fuse_method!(open_dir, &FuseOpenIn, FuseOpenOut);
     fuse_method!(read_dir, &FuseReadIn, &mut [IoSliceMut]);
